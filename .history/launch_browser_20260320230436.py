@@ -1,0 +1,125 @@
+"""
+Launch Swiggy Instamart with Selenium (non-headless).
+"""
+
+import random
+import time
+import traceback
+import json
+from urllib.request import urlopen
+
+from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+def get_current_lat_lng() -> tuple[float, float]:
+    """Best-effort current location via IP geolocation."""
+    fallback = (12.9716, 77.5946)
+    try:
+        with urlopen("https://ipapi.co/json/", timeout=8) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        lat = float(data["latitude"])
+        lng = float(data["longitude"])
+        print(f"[*] Using current location: lat={lat}, lng={lng}")
+        return lat, lng
+    except Exception as exc:
+        print(f"[WARNING] Could not detect current location ({exc}); using fallback.")
+        return fallback
+
+
+def main() -> None:
+    base_url = "https://www.swiggy.com/instamart"
+    store_lat, store_lng = get_current_lat_lng()
+    print(f"[*] Using store location: lat={store_lat}, lng={store_lng}")
+    max_wait_time = 20
+
+    options = Options()
+    options.add_argument("--start-maximized")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+    driver = None
+
+    try:
+        print("[1/4] Starting Chrome WebDriver...")
+        driver = webdriver.Chrome(options=options)
+        print("[2/4] WebDriver started.")
+
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+            },
+        )
+        driver.execute_cdp_cmd(
+            "Emulation.setGeolocationOverride",
+            {"latitude": float(store_lat), "longitude": float(store_lng), "accuracy": 100},
+        )
+        driver.execute_cdp_cmd(
+            "Browser.grantPermissions",
+            {"origin": base_url, "permissions": ["geolocation"]},
+        )
+
+        print(f"[3/4] Opening {base_url} ...")
+        driver.set_page_load_timeout(60)
+        driver.get(base_url)
+        WebDriverWait(driver, 20).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        print("[4/4] Browser launched successfully.")
+        time.sleep(random.uniform(0, 0.5))
+
+        driver.execute_cdp_cmd(
+            "Emulation.setGeolocationOverride",
+            {
+                "latitude": float(store_lat),
+                "longitude": float(store_lng),
+                "accuracy": 100,
+            },
+        )
+
+        print(f"[*] Waiting for 'Share location' button (max {max_wait_time}s)...")
+        wait = WebDriverWait(driver, max_wait_time)
+        location_button_locator = (By.CSS_SELECTOR, "div[data-testid='set-gps-button']")
+
+        try:
+            location_button = wait.until(EC.element_to_be_clickable(location_button_locator))
+            print("[*] 'Share location' button found and is clickable.")
+            time.sleep(random.uniform(0.5, 1.2))
+            location_button.click()
+            print("[*] Clicked 'Share location'.")
+            time.sleep(random.uniform(1.0, 2.0))
+        except TimeoutException:
+            print("[*] 'Share location' button did not appear. Continuing.")
+
+        driver.execute_script("window.scrollBy(0, 350);")
+        print("Scrolled down 350 pixels")
+        time.sleep(random.uniform(0, 0.8))
+        driver.execute_script("window.scrollBy(0, -180);")
+        print("Scrolled up 180 pixels")
+        time.sleep(random.uniform(0, 0.6))
+
+        # Focus the page again
+        driver.execute_script("document.hasFocus() ? null : window.focus();")
+        time.sleep(random.uniform(0.2, 0.5))
+
+        input("Instamart is open. Press Enter to close the browser...")
+    except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+    finally:
+        if driver:
+            driver.quit()
+            print("[*] Browser closed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,79 @@
+"""
+Launch Swiggy Instamart with Selenium (non-headless).
+"""
+
+from random import random
+from time import time
+import traceback
+
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+def main() -> None:
+    base_url = "https://www.swiggy.com/instamart"
+    store_lat = 12.9716
+    store_lng = 77.5946
+
+    options = Options()
+    options.add_argument("--start-maximized")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+    driver = None
+
+    try:
+        print("[1/4] Starting Chrome WebDriver...")
+        driver = webdriver.Chrome(options=options)
+        print("[2/4] WebDriver started.")
+
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+            },
+        )
+        driver.execute_cdp_cmd(
+            "Emulation.setGeolocationOverride",
+            {"latitude": float(store_lat), "longitude": float(store_lng), "accuracy": 100},
+        )
+        driver.execute_cdp_cmd(
+            "Browser.grantPermissions",
+            {"origin": base_url, "permissions": ["geolocation"]},
+        )
+
+        print(f"[3/4] Opening {base_url} ...")
+        driver.set_page_load_timeout(60)
+        driver.get(base_url)
+        WebDriverWait(driver, 20).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        print("[4/4] Browser launched successfully.")
+        time.sleep(random.uniform(0, 0.5))
+
+        driver.execute_script("window.scrollBy(0, 350);")
+        time.sleep(random.uniform(0, 0.8))
+        driver.execute_script("window.scrollBy(0, -180);")
+        time.sleep(random.uniform(0, 0.6))
+
+        # Focus the page again
+        driver.execute_script("document.hasFocus() ? null : window.focus();")
+        time.sleep(random.uniform(0.2, 0.5))
+
+        input("Instamart is open. Press Enter to close the browser...")
+    except Exception as exc:
+        print(f"[ERROR] {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+    finally:
+        if driver:
+            driver.quit()
+            print("[*] Browser closed.")
+
+
+if __name__ == "__main__":
+    main()
