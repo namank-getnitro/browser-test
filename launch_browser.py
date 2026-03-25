@@ -25,6 +25,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Tuple
 from urllib.request import urlopen
@@ -113,12 +114,69 @@ def get_current_lat_lng() -> Tuple[float, float]:
         lat = float(data["latitude"])
         lng = float(data["longitude"])
         print(f"[*] Using current location: lat={lat}, lng={lng}")
-        # return lat, lng
-        return fallback
+        return lat, lng
     except Exception as exc:
         print(f"[WARNING] Could not detect current location ({exc}); using fallback.")
         return fallback
 
+
+def jitter_lat_lng(
+    base_lat: float, base_lng: float, *, radius_meters: float, rng: random.Random
+) -> Tuple[float, float]:
+    """Return a random point within radius (meters) around base lat/lng."""
+    if radius_meters <= 0:
+        return base_lat, base_lng
+
+    # Uniformly distributed in a circle.
+    r = radius_meters * math.sqrt(rng.random())
+    theta = 2.0 * math.pi * rng.random()
+    dx = r * math.cos(theta)  # meters east
+    dy = r * math.sin(theta)  # meters north
+
+    meters_per_deg_lat = 111_320.0
+    meters_per_deg_lng = meters_per_deg_lat * max(0.2, math.cos(math.radians(base_lat)))
+
+    lat = base_lat + (dy / meters_per_deg_lat)
+    lng = base_lng + (dx / meters_per_deg_lng)
+    return lat, lng
+
+
+# Rough India bounding box (keeps coords on mainland+NE; excludes far offshore).
+INDIA_LAT_MIN = 8.0
+INDIA_LAT_MAX = 37.5
+INDIA_LNG_MIN = 68.0
+INDIA_LNG_MAX = 97.5
+
+# Optional “more realistic” seed cities (lat, lng). We’ll pick one and jitter around it.
+INDIA_CITIES: List[Tuple[float, float]] = [
+    (28.6139, 77.2090),  # Delhi
+    (19.0760, 72.8777),  # Mumbai
+    (12.9716, 77.5946),  # Bengaluru
+    (13.0827, 80.2707),  # Chennai
+    (22.5726, 88.3639),  # Kolkata
+    (17.3850, 78.4867),  # Hyderabad
+    (18.5204, 73.8567),  # Pune
+    (23.0225, 72.5714),  # Ahmedabad
+]
+
+
+def random_india_lat_lng(*, rng: random.Random) -> Tuple[float, float]:
+    """Uniform random point in an India-ish bounding box."""
+    lat = rng.uniform(INDIA_LAT_MIN, INDIA_LAT_MAX)
+    lng = rng.uniform(INDIA_LNG_MIN, INDIA_LNG_MAX)
+    return lat, lng
+
+
+def session_lat_lng_india(*, session_num: int, jitter_meters: float) -> Tuple[float, float]:
+    """Pick a session-specific India coordinate (city-biased) + jitter."""
+    rng = random.Random(time.time_ns() + (session_num * 99991))
+    # 70% choose a major city seed, 30% anywhere in India bbox.
+    if rng.random() < 0.7:
+        base_lat, base_lng = rng.choice(INDIA_CITIES)
+    else:
+        base_lat, base_lng = random_india_lat_lng(rng=rng)
+    lat, lng = jitter_lat_lng(base_lat, base_lng, radius_meters=jitter_meters, rng=rng)
+    return lat, lng
 
 def poll_required_cookie_header(driver: webdriver.Chrome, wait_seconds: float) -> str:
     """Poll CDP cookies until required Instamart session cookies are present."""
@@ -177,7 +235,12 @@ def hard_reload_and_clear_cache(driver: webdriver.Chrome) -> None:
         print(f"[WARNING] Cache cleanup failed: {exc}")
 
 
-def build_chrome_options(*, proxy: Optional[Tuple[str, str, str, str]] = None, profile_dir: Optional[str] = None) -> Options:
+def build_chrome_options(
+    *,
+    proxy: Optional[Tuple[str, str, str, str]] = None,
+    profile_dir: Optional[str] = None,
+    detach: bool = False,
+) -> Options:
     options = Options()
     options.add_argument("--start-maximized")
     options.add_argument("--no-sandbox")
@@ -187,6 +250,9 @@ def build_chrome_options(*, proxy: Optional[Tuple[str, str, str, str]] = None, p
     options.add_argument("--disable-software-rasterizer")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
+    if detach:
+        # Keep Chrome open even if WebDriver/ChromeDriver exits.
+        options.add_experimental_option("detach", True)
 
     if profile_dir:
         options.add_argument(f"--user-data-dir={profile_dir}")
@@ -213,10 +279,12 @@ def run_single_instamart_session(
     total_sessions: int,
     store_lat: float,
     store_lng: float,
+    geo_jitter_meters: float,
     base_url: str,
     max_wait_time: int,
     wait_for_enter: bool,
     proxy: Optional[Tuple[str, str, str, str]] = None,
+    auto_close: bool = False,
 ) -> str:
     """
     One browser: open Instamart, location flow, extract cookies, clear geo override, quit.
@@ -225,10 +293,24 @@ def run_single_instamart_session(
     sep = "=" * 60
     print(f"\n{sep}\n[*] Browser session {session_num}/{total_sessions}\n{sep}\n")
 
+    # Per-session unique lat/lng in India (city-biased) so every browser gets a different location.
+    store_lat, store_lng = session_lat_lng_india(
+        session_num=session_num,
+        jitter_meters=geo_jitter_meters,
+    )
+    print(
+        f"[*] Session {session_num}: using lat={store_lat:.6f}, lng={store_lng:.6f} "
+        f"(jitter_radius_m={geo_jitter_meters})"
+    )
+
     profile_dir = None
     if proxy:
         profile_dir = tempfile.mkdtemp(prefix=f"chrome_proxy_profile_{session_num}_")
-    options = build_chrome_options(proxy=proxy, profile_dir=profile_dir)
+    options = build_chrome_options(
+        proxy=proxy,
+        profile_dir=profile_dir,
+        detach=not auto_close,
+    )
     driver: Optional[webdriver.Chrome] = None
     cookie_header = ""
 
@@ -317,10 +399,18 @@ def run_single_instamart_session(
         traceback.print_exc()
     finally:
         if driver:
-            # hard_reload_and_clear_cache(driver)
-            # driver.quit()
-            print(f"[*] Session {session_num}: browser closed.")
-        if profile_dir and os.path.exists(profile_dir):
+            if auto_close:
+                # hard_reload_and_clear_cache(driver)
+                driver.quit()
+                print(f"[*] Session {session_num}: browser closed.")
+            else:
+                print(
+                    f"[*] Session {session_num}: leaving browser OPEN. "
+                    f"(auto-close disabled; close manually when done)"
+                )
+
+        # Only delete the profile dir if we also closed the browser.
+        if auto_close and profile_dir and os.path.exists(profile_dir):
             try:
                 shutil.rmtree(profile_dir)
                 print(f"[*] Session {session_num}: cleaned proxy profile dir.")
@@ -348,6 +438,13 @@ def main() -> None:
         help="Seconds to wait between closing one browser and starting the next. Default: 2",
     )
     parser.add_argument(
+        "--geo-jitter-meters",
+        type=float,
+        default=75.0,
+        metavar="M",
+        help="Randomize (unique) lat/lng per session within this radius (meters). Default: 75",
+    )
+    parser.add_argument(
         "--interactive",
         action="store_true",
         help="After each session, wait for Enter before closing that browser (useful with -n > 1).",
@@ -373,6 +470,11 @@ def main() -> None:
         default=None,
         metavar="W",
         help="Cap concurrent browsers (default: same as -n). Use with --parallel.",
+    )
+    parser.add_argument(
+        "--auto-close",
+        action="store_true",
+        help="Close each browser at end (quit driver + cleanup profile dir). Default: leave browser open.",
     )
     args = parser.parse_args()
 
@@ -423,10 +525,12 @@ def main() -> None:
             total_sessions=args.browsers,
             store_lat=store_lat,
             store_lng=store_lng,
+            geo_jitter_meters=float(args.geo_jitter_meters),
             base_url=base_url,
             max_wait_time=max_wait_time,
             wait_for_enter=wait_for_enter,
             proxy=proxy,
+            auto_close=bool(args.auto_close),
         )
         return i, ck
 
