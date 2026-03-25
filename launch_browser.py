@@ -7,6 +7,7 @@ then closes. Next session starts a fresh browser.
   python3 launch_browser.py -n 3              # 3 browsers back-to-back, no Enter between
   python3 launch_browser.py -n 3 --interactive  # pause with Enter before each close
   python3 launch_browser.py -n 3 --delay 5    # 5s gap between sessions
+  python3 launch_browser.py -n 4 --parallel   # 4 visible Chromes at once (heavy)
 
 Debugging:
   python3 launch_browser.py --breakpoint   # breakpoint() at start of main()
@@ -20,6 +21,11 @@ import random
 import time
 import traceback
 import json
+import os
+import shutil
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Tuple
 from urllib.request import urlopen
 
@@ -33,6 +39,69 @@ from selenium.webdriver.support.ui import WebDriverWait
 COOKIE_READY_WAIT_SECONDS = 15
 COOKIE_READY_POLL_INTERVAL_SECONDS = 0.8
 REQUIRED_SESSION_COOKIE_NAMES = ("deviceId", "tid", "sid")
+
+
+def load_proxies_file(path: str) -> List[Tuple[str, str, str, str]]:
+    """Load proxies from file lines: username:password:host:port."""
+    proxies: List[Tuple[str, str, str, str]] = []
+    if not os.path.exists(path):
+        return proxies
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f.readlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":")
+            if len(parts) != 4:
+                print(f"[WARNING] Skipping invalid proxy line (expected u:p:h:port): {line}")
+                continue
+            username, password, host, port = parts
+            proxies.append((username, password, host, port))
+    return proxies
+
+
+def get_proxy_extension_zip(
+    *, proxy_host: str, proxy_port: str, proxy_user: str, proxy_pass: str, temp_dir: str
+) -> str:
+    """Create a temporary Chrome extension ZIP to set proxy + auth (Manifest v2)."""
+    manifest_json = """
+{
+  "version": "1.0.0",
+  "manifest_version": 2,
+  "name": "Chrome Proxy Auth",
+  "permissions": ["proxy", "tabs", "unlimitedStorage", "storage", "<all_urls>", "webRequest", "webRequestBlocking"],
+  "background": { "scripts": ["background.js"] },
+  "minimum_chrome_version": "22.0.0"
+}
+""".strip()
+
+    background_js = (
+        """
+var config = {
+  mode: "fixed_servers",
+  rules: {
+    singleProxy: { scheme: "http", host: "%(host)s", port: parseInt(%(port)s) },
+    bypassList: ["localhost"]
+  }
+};
+chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
+function callbackFn(details) {
+  return { authCredentials: { username: "%(user)s", password: "%(pass)s" } };
+}
+chrome.webRequest.onAuthRequired.addListener(
+  callbackFn,
+  {urls: ["<all_urls>"]},
+  ["blocking"]
+);
+"""
+        % {"host": proxy_host, "port": proxy_port, "user": proxy_user, "pass": proxy_pass}
+    ).strip()
+
+    extension_path = os.path.join(temp_dir, "proxy_auth_extension.zip")
+    with zipfile.ZipFile(extension_path, "w", zipfile.ZIP_DEFLATED) as zp:
+        zp.writestr("manifest.json", manifest_json)
+        zp.writestr("background.js", background_js)
+    return extension_path
 
 
 def get_current_lat_lng() -> Tuple[float, float]:
@@ -108,7 +177,7 @@ def hard_reload_and_clear_cache(driver: webdriver.Chrome) -> None:
         print(f"[WARNING] Cache cleanup failed: {exc}")
 
 
-def build_chrome_options() -> Options:
+def build_chrome_options(*, proxy: Optional[Tuple[str, str, str, str]] = None, profile_dir: Optional[str] = None) -> Options:
     options = Options()
     options.add_argument("--start-maximized")
     options.add_argument("--no-sandbox")
@@ -118,6 +187,23 @@ def build_chrome_options() -> Options:
     options.add_argument("--disable-software-rasterizer")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
+
+    if profile_dir:
+        options.add_argument(f"--user-data-dir={profile_dir}")
+
+    if proxy:
+        user, pw, host, port = proxy
+        # Use extension for authenticated proxy (most stable for Selenium).
+        ext_zip = get_proxy_extension_zip(
+            proxy_host=host,
+            proxy_port=port,
+            proxy_user=user,
+            proxy_pass=pw,
+            temp_dir=profile_dir or tempfile.mkdtemp(prefix="chrome_proxy_"),
+        )
+        options.add_extension(ext_zip)
+        print(f"[*] Proxy enabled: {host}:{port} (auth user={user})")
+
     return options
 
 
@@ -130,6 +216,7 @@ def run_single_instamart_session(
     base_url: str,
     max_wait_time: int,
     wait_for_enter: bool,
+    proxy: Optional[Tuple[str, str, str, str]] = None,
 ) -> str:
     """
     One browser: open Instamart, location flow, extract cookies, clear geo override, quit.
@@ -138,7 +225,10 @@ def run_single_instamart_session(
     sep = "=" * 60
     print(f"\n{sep}\n[*] Browser session {session_num}/{total_sessions}\n{sep}\n")
 
-    options = build_chrome_options()
+    profile_dir = None
+    if proxy:
+        profile_dir = tempfile.mkdtemp(prefix=f"chrome_proxy_profile_{session_num}_")
+    options = build_chrome_options(proxy=proxy, profile_dir=profile_dir)
     driver: Optional[webdriver.Chrome] = None
     cookie_header = ""
 
@@ -228,8 +318,14 @@ def run_single_instamart_session(
     finally:
         if driver:
             # hard_reload_and_clear_cache(driver)
-            driver.quit()
+            # driver.quit()
             print(f"[*] Session {session_num}: browser closed.")
+        if profile_dir and os.path.exists(profile_dir):
+            try:
+                shutil.rmtree(profile_dir)
+                print(f"[*] Session {session_num}: cleaned proxy profile dir.")
+            except Exception as exc:
+                print(f"[WARNING] Could not remove profile dir {profile_dir}: {exc}")
 
     return cookie_header
 
@@ -266,10 +362,28 @@ def main() -> None:
         action="store_true",
         help="Same as --breakpoint (alias).",
     )
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Run all N browsers at the same time (thread pool; one Chrome per thread).",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        metavar="W",
+        help="Cap concurrent browsers (default: same as -n). Use with --parallel.",
+    )
     args = parser.parse_args()
 
     if args.browsers < 1:
         print("[ERROR] --browsers must be >= 1")
+        return
+
+    if args.parallel and args.interactive:
+        print("[WARNING] --interactive is not supported with --parallel; continuing without stdin pause.")
+    if args.parallel and args.max_workers is not None and args.max_workers < 1:
+        print("[ERROR] --max-workers must be >= 1")
         return
 
     if args.breakpoint or args.pdb:
@@ -284,8 +398,16 @@ def main() -> None:
     print(f"[*] Using store location: lat={store_lat}, lng={store_lng}")
     max_wait_time = 20
 
-    # One browser: pause before close. Multiple: no pause unless --interactive.
-    if args.interactive:
+    proxies_path = os.path.join(os.path.dirname(__file__), "proxies.txt")
+    proxies = load_proxies_file(proxies_path)
+    if proxies:
+        print(f"[*] Loaded {len(proxies)} proxies from {proxies_path}")
+    else:
+        print(f"[*] No proxies loaded (missing/empty): {proxies_path}")
+
+    if args.parallel:
+        wait_for_enter = False
+    elif args.interactive:
         wait_for_enter = True
     elif args.browsers == 1:
         wait_for_enter = True
@@ -294,8 +416,9 @@ def main() -> None:
 
     results: List[Tuple[int, str]] = []
 
-    for i in range(1, args.browsers + 1):
-        cookie = run_single_instamart_session(
+    def _one_session(i: int) -> Tuple[int, str]:
+        proxy = proxies[(i - 1) % len(proxies)] if proxies else None
+        ck = run_single_instamart_session(
             session_num=i,
             total_sessions=args.browsers,
             store_lat=store_lat,
@@ -303,12 +426,36 @@ def main() -> None:
             base_url=base_url,
             max_wait_time=max_wait_time,
             wait_for_enter=wait_for_enter,
+            proxy=proxy,
         )
-        results.append((i, cookie))
+        return i, ck
 
-        if i < args.browsers:
-            print(f"\n[*] Waiting {args.delay}s before next browser...\n")
-            time.sleep(args.delay)
+    if args.parallel:
+        cap = args.max_workers if args.max_workers is not None else args.browsers
+        max_workers = max(1, min(cap, args.browsers))
+        print(
+            f"[*] Parallel mode: {args.browsers} visible session(s), "
+            f"up to {max_workers} concurrent (logs may interleave)."
+        )
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_to_sid = {
+                pool.submit(_one_session, i): i for i in range(1, args.browsers + 1)
+            }
+            for fut in as_completed(future_to_sid):
+                sid = future_to_sid[fut]
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    print(f"[ERROR] Session {sid} crashed: {exc}")
+                    traceback.print_exc()
+                    results.append((sid, ""))
+        results.sort(key=lambda t: t[0])
+    else:
+        for i in range(1, args.browsers + 1):
+            results.append(_one_session(i))
+            if i < args.browsers:
+                print(f"\n[*] Waiting {args.delay}s before next browser...\n")
+                time.sleep(args.delay)
 
     print("\n" + "=" * 60)
     print("[*] All sessions finished. Summary:")

@@ -6,6 +6,7 @@ but no visible window. Uses --headless=new and a fixed window size; spoofs UA to
 "HeadlessChrome" from the default headless user agent.
 
   python3 launch_browser_headless.py -n 2
+  python3 launch_browser_headless.py -n 4 --parallel   # 4 headless Chromes at the same time
   python3 launch_browser_headless.py -n 1 --interactive   # rare: pause before quit
 """
 
@@ -14,6 +15,7 @@ import random
 import time
 import traceback
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Tuple
 from urllib.request import urlopen
 
@@ -63,6 +65,7 @@ def poll_required_cookie_header(driver: webdriver.Chrome, wait_seconds: float) -
 
 def clear_geolocation_override(driver: webdriver.Chrome) -> None:
     try:
+        
         driver.execute_cdp_cmd("Emulation.clearGeolocationOverride", {})
         print("[*] Geolocation override reset (cleared).")
     except Exception as exc:
@@ -250,10 +253,28 @@ def main() -> None:
         action="store_true",
         help="Wait for Enter before closing each session.",
     )
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Run all N browsers at the same time (thread pool; one Chrome per thread).",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        metavar="W",
+        help="Cap concurrent browsers (default: same as -n). Use with --parallel to avoid overloading RAM/CPU.",
+    )
     args = parser.parse_args()
 
     if args.browsers < 1:
         print("[ERROR] --browsers must be >= 1")
+        return
+
+    if args.parallel and args.interactive:
+        print("[WARNING] --interactive is not supported with --parallel; continuing without stdin pause.")
+    if args.parallel and args.max_workers is not None and args.max_workers < 1:
+        print("[ERROR] --max-workers must be >= 1")
         return
 
     base_url = "https://www.swiggy.com/instamart"
@@ -261,13 +282,12 @@ def main() -> None:
     print(f"[*] Using store location: lat={store_lat}, lng={store_lng}")
     max_wait_time = 20
 
-    # Headless: no stdin pause unless explicitly requested.
-    wait_for_enter = bool(args.interactive)
+    wait_for_enter = bool(args.interactive) and not args.parallel
 
     results: List[Tuple[int, str]] = []
 
-    for i in range(1, args.browsers + 1):
-        cookie = run_single_instamart_session_headless(
+    def _one_session(i: int) -> Tuple[int, str]:
+        ck = run_single_instamart_session_headless(
             session_num=i,
             total_sessions=args.browsers,
             store_lat=store_lat,
@@ -276,11 +296,35 @@ def main() -> None:
             max_wait_time=max_wait_time,
             wait_for_enter=wait_for_enter,
         )
-        results.append((i, cookie))
+        return i, ck
 
-        if i < args.browsers:
-            print(f"\n[*] Waiting {args.delay}s before next session...\n")
-            time.sleep(args.delay)
+    if args.parallel:
+        cap = args.max_workers if args.max_workers is not None else args.browsers
+        max_workers = max(1, min(cap, args.browsers))
+        print(
+            f"[*] Parallel mode: {args.browsers} session(s), "
+            f"up to {max_workers} concurrent (logs may interleave)."
+        )
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            future_to_sid = {
+                pool.submit(_one_session, i): i for i in range(1, args.browsers + 1)
+            }
+            for fut in as_completed(future_to_sid):
+                sid = future_to_sid[fut]
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    print(f"[ERROR] Session {sid} crashed: {exc}")
+                    traceback.print_exc()
+                    results.append((sid, ""))
+        results.sort(key=lambda t: t[0])
+    else:
+        for i in range(1, args.browsers + 1):
+            results.append(_one_session(i))
+            if i < args.browsers:
+                pass
+                # print(f"\n[*] Waiting {args.delay}s before next session...\n")
+                # time.sleep(args.delay)
 
     print("\n" + "=" * 60)
     print("[*] All headless sessions finished. Summary:")
